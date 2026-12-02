@@ -65,6 +65,11 @@ _request_store: ContextVar[dict[str, Any] | None] = ContextVar(
     "container_request_store", default=None
 )
 
+# Khoá đánh dấu store của một request ĐÃ ĐÓNG (on_request_end đã chạy). Task tạo
+# bằng asyncio.create_task trong request sao chép contextvars, nên vẫn cầm đúng
+# dict này sau khi request xong — xem `_store_for`.
+_CLOSED = "__request_scope_closed__"
+
 
 def injectable(
     cls: type[T] | None = None, *, scope: Scope = Scope.SINGLETON
@@ -268,6 +273,22 @@ class Container:
                 f"'{key}' là provider request-scoped nhưng không có request scope nào đang mở. "
                 "Bọc lời gọi trong `async with request_scope():` (endpoint đã tự làm việc này)."
             )
+        if store.get(_CLOSED):
+            # Request đã đóng mà vẫn có người hỏi: một task nền tạo trong request
+            # (asyncio.create_task sao chép contextvars) chạy lâu hơn request.
+            # Provider có `on_request_end` (SqlUnitOfWork, MemoryUnitOfWork) đã
+            # kết thúc vòng đời: trả instance cũ thì nó mở connection + transaction
+            # mới mà không ai commit/đóng nữa — lệnh ghi mất, connection rò tới khi
+            # GC cắt ("garbage collector is trying to clean up non-checked-in
+            # connection"). Báo "không có request" để database rơi về nhánh ngoài
+            # request (mỗi thao tác tự commit), giống `detach_request_scope`.
+            # Provider không có hook (Principal...) thì vẫn đọc được như cũ.
+            cls = _REGISTRY.get(key.split("[", 1)[0])
+            if cls is not None and getattr(cls, "on_request_end", None) is not None:
+                raise RuntimeError(
+                    f"'{key}' thuộc một request đã đóng (task nền tạo trong request chạy "
+                    "lâu hơn request). Ngoài request scope."
+                )
         return store
 
     def _build_kwargs(self, cls: type, scope: Scope, skip: int = 0) -> dict[str, Any]:
@@ -356,11 +377,18 @@ async def request_scope() -> AsyncIterator[dict[str, Any]]:
         error = exc
         raise
     finally:
-        for instance in reversed(list(store.values())):
-            hook: Callable[..., Any] | None = getattr(instance, "on_request_end", None)
-            if hook is not None:
-                await hook(error)
-        _request_store.reset(token)
+        try:
+            for instance in reversed(list(store.values())):
+                hook: Callable[..., Any] | None = getattr(instance, "on_request_end", None)
+                if hook is not None:
+                    await hook(error)
+        finally:
+            # Task nền tạo trong request vẫn cầm dict này (contextvars được sao chép):
+            # đánh dấu đã đóng để nó không dùng lại UnitOfWork vừa kết thúc.
+            for key in [k for k, v in store.items() if getattr(v, "on_request_end", None) is not None]:
+                del store[key]
+            store[_CLOSED] = True
+            _request_store.reset(token)
 
 
 def detach_request_scope() -> None:

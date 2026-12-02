@@ -3,6 +3,21 @@
 Theo [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/); phiên bản theo
 [SemVer](https://semver.org/lang/vi/).
 
+## [0.4.1] — 2026-12-02
+
+### Sửa
+
+- **Task nền tạo trong request làm rò connection và mất lệnh ghi.**
+  `asyncio.create_task` sao chép contextvars, nên task tạo trong một HTTP
+  request vẫn thấy request scope của nó sau khi request đã đóng. Thao tác
+  database trong task lấy lại `SqlUnitOfWork` đã kết thúc, mở một connection +
+  transaction mới mà không ai commit hay đóng: lệnh ghi mất, log có dòng
+  `The garbage collector is trying to clean up non-checked-in connection`.
+  Giờ request đóng thì scope được đánh dấu đã đóng; provider có
+  `on_request_end` (UnitOfWork) không còn resolve được từ đó, nên database tự
+  chuyển sang nhánh ngoài request (mỗi thao tác tự commit), giống `@worker`.
+  Provider khác (`Principal`...) vẫn đọc được như trước.
+
 ## [0.4.0] — 2026-08-28
 
 ### Thêm
